@@ -1,0 +1,300 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>AI Platformer MVP (Phaser 3)</title>
+  <style>
+    body { margin: 0; background: #1b2b34; color: #fff; font-family: Arial, sans-serif; }
+    #game { display:block; margin: 0 auto; }
+    .hint { position: absolute; top: 10px; left: 10px; color:#eee; font-size:13px; }
+  </style>
+</head>
+<body>
+  <div class="hint">Move: ← → | Jump: ↑ or Space | Jump on enemies to defeat</div>
+
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+  <script>
+  window.addEventListener('load', function() {
+
+    const WIDTH = 800, HEIGHT = 600;
+
+    const config = {
+      type: Phaser.AUTO,
+      width: WIDTH,
+      height: HEIGHT,
+      backgroundColor: 0x12202a,
+      physics: {
+        default: 'arcade',
+        arcade: { gravity: { y: 1000 }, debug: false }
+      },
+      scene: { preload, create, update }
+    };
+
+    const game = new Phaser.Game(config);
+
+    // ---------- Scene functions ----------
+    let cursors, spaceKey;
+    let player, platforms, coins, enemies;
+    let score = 0, lives = 3;
+    let scoreText, livesText, adaptText;
+    const playerStats = {
+      jumpsTimestamps: [],   // timestamps of jumps
+      lastZones: [],        // last N zones visited (for repeated path detection)
+      zoneCounts: {}        // counts per zone (optional)
+    };
+    const NUM_ZONES = 4;    // divide level horizontally to detect repeated paths
+
+    function preload() {
+      // no external assets — we'll generate simple textures in create()
+    }
+
+    function create() {
+      // Create simple textures with graphics (so no external assets needed)
+      const g = this.add.graphics();
+      // player texture (green rectangle)
+      g.fillStyle(0x00aa66, 1);
+      g.fillRect(0,0,36,48);
+      g.generateTexture('playerTex', 36, 48);
+      g.clear();
+
+      // enemy texture (red rectangle)
+      g.fillStyle(0xee4444, 1);
+      g.fillRect(0,0,40,28);
+      g.generateTexture('enemyTex', 40, 28);
+      g.clear();
+
+      // coin texture (yellow circle)
+      g.fillStyle(0xffdd33, 1);
+      g.fillCircle(12,12,12);
+      g.generateTexture('coinTex', 24, 24);
+      g.clear();
+
+      // platform texture (brown)
+      g.fillStyle(0x8b6b4a, 1);
+      g.fillRect(0,0,200,32);
+      g.generateTexture('platformTex', 200, 32);
+      g.clear();
+
+      // --- world and platforms ---
+      platforms = this.physics.add.staticGroup();
+      // ground (stretched)
+      const ground = platforms.create(WIDTH/2, HEIGHT - 8, 'platformTex').setScale(4,1).refreshBody();
+      // some floating platforms
+      platforms.create(400, 450, 'platformTex');
+      platforms.create(150, 350, 'platformTex');
+      platforms.create(650, 300, 'platformTex');
+
+      // --- player ---
+      player = this.physics.add.sprite(100, 420, 'playerTex');
+      player.setCollideWorldBounds(true);
+      player.setBounce(0.1);
+      player.body.setSize(30,44);
+
+      // --- coins ---
+      coins = this.physics.add.group({ allowGravity: false });
+      coins.create(250, 320, 'coinTex');
+      coins.create(600, 260, 'coinTex');
+      coins.create(500, 400, 'coinTex');
+
+      // --- enemies ---
+      enemies = this.physics.add.group();
+      // helper on scene to create enemies (bound to this)
+      this.createEnemy = (x, y) => {
+        const e = enemies.create(x, y, 'enemyTex');
+        e.setCollideWorldBounds(true);
+        e.setBounce(0.1);
+        e.startX = x;
+        e.patrolRange = 140;                // how far from startX to patrol
+        e.baseSpeed = 80 + Math.random()*60; // base patrol speed
+        // random start direction
+        const dir = Math.random() < 0.5 ? -1 : 1;
+        e.setVelocityX(dir * e.baseSpeed);
+        // ensure it collides with platforms
+        this.physics.add.collider(e, platforms);
+        return e;
+      };
+
+      // spawn a couple of enemies
+      this.createEnemy(500, 420);
+      this.createEnemy(680, 260);
+
+      // --- collisions & overlaps ---
+      this.physics.add.collider(player, platforms);
+      this.physics.add.collider(enemies, platforms);
+      this.physics.add.collider(coins, platforms);
+
+      this.physics.add.overlap(player, coins, collectCoin, null, this);
+      this.physics.add.collider(player, enemies, onPlayerEnemyCollision, null, this);
+
+      // --- input ---
+      cursors = this.input.keyboard.createCursorKeys();
+      spaceKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
+
+      // --- UI ---
+      scoreText = this.add.text(16,16, 'Score: 0', { font: '18px Arial', fill: '#ffffff' });
+      livesText = this.add.text(16,40, 'Lives: 3', { font: '18px Arial', fill: '#ffffff' });
+      adaptText = this.add.text(WIDTH - 16, 16, 'AI: passive', { font: '14px Arial', fill: '#fff' }).setOrigin(1, 0);
+
+      // camera
+      this.cameras.main.setBounds(0,0,WIDTH,HEIGHT);
+      this.cameras.main.startFollow(player, true, 0.08, 0.08);
+    }
+
+    function update(time, delta) {
+      // --- player movement ---
+      const speed = 200;
+      if (cursors.left.isDown) {
+        player.setVelocityX(-speed);
+        player.flipX = true;
+      } else if (cursors.right.isDown) {
+        player.setVelocityX(speed);
+        player.flipX = false;
+      } else {
+        player.setVelocityX(0);
+      }
+
+      // Jump (Up or Space). Only count jump when player is on floor (or platform)
+      const onGround = player.body.blocked.down || player.body.touching.down;
+      if ((Phaser.Input.Keyboard.JustDown(cursors.up) || Phaser.Input.Keyboard.JustDown(spaceKey)) && onGround) {
+        player.setVelocityY(-460);
+        // track jump timestamp
+        playerStats.jumpsTimestamps.push(Date.now());
+        // record zone visited at jump moment
+        const zone = Math.floor(player.x / (WIDTH / NUM_ZONES));
+        playerStats.zoneCounts[zone] = (playerStats.zoneCounts[zone] || 0) + 1;
+        playerStats.lastZones.push(zone);
+        if (playerStats.lastZones.length > 8) playerStats.lastZones.shift();
+      }
+
+      // --- enemy patrol & simple AI adaptation check ---
+      // 1) Compute recent jump rate (jumps in last ~7 seconds)
+      const now = Date.now();
+      // prune old timestamps older than 10s (keeps array small)
+      playerStats.jumpsTimestamps = playerStats.jumpsTimestamps.filter(t => now - t < 10000);
+      const recentJumps = playerStats.jumpsTimestamps.filter(t => now - t < 7000).length;
+
+      // If player is jumping a lot, make enemies more aggressive
+      const aggressive = recentJumps >= 3;
+
+      // update adapt text
+      adaptText.setText( aggressive ? 'AI: aggressive' : 'AI: passive' );
+
+      // For each enemy, enforce patrol and apply adaptation (speed boost + chance to jump)
+      enemies.children.each(function(e) {
+        // reverse direction on patrol boundaries or on collision horizontally
+        if (!e.startX) e.startX = e.x;
+        const leftLimit = e.startX - e.patrolRange;
+        const rightLimit = e.startX + e.patrolRange;
+
+        // decide desired speed
+        const speedMul = aggressive ? 1.5 : 1.0;
+        // keep sign consistent with current velocity sign
+        if (e.body.velocity.x > 0) {
+          e.setVelocityX(Math.abs(e.baseSpeed) * speedMul);
+        } else {
+          e.setVelocityX(-Math.abs(e.baseSpeed) * speedMul);
+        }
+
+        // reverse when reached patrol range or blocked by tile
+        if (e.x > rightLimit || e.body.blocked.right) {
+          e.setVelocityX(-Math.abs(e.body.velocity.x));
+        } else if (e.x < leftLimit || e.body.blocked.left) {
+          e.setVelocityX(Math.abs(e.body.velocity.x));
+        }
+
+        // if aggressive, small chance to jump when on ground (to counter heavy jumpers)
+        if (aggressive && (e.body.blocked.down || e.body.touching.down) && Math.random() < 0.01) {
+          e.setVelocityY(-360);
+        }
+
+      }, this);
+
+      // --- repeated path detection ---
+      // if the last 4 recorded zones are identical -> spawn an enemy in that zone
+      if (playerStats.lastZones.length >= 4) {
+        const last4 = playerStats.lastZones.slice(-4);
+        const allSame = last4.every(v => v === last4[0]);
+        if (allSame) {
+          // spawn an enemy centered in that zone (one-time until zones change)
+          const zone = last4[0];
+          spawnEnemyAtZone.call(this, zone);
+          // clear lastZones to avoid immediate repeated spawns
+          playerStats.lastZones = [];
+        }
+      }
+
+      // update UI text
+      scoreText.setText('Score: ' + score);
+      livesText.setText('Lives: ' + lives);
+
+    } // end update
+
+    // ---------- helpers ----------
+    function collectCoin(player, coin) {
+      coin.disableBody(true, true);
+      score += 50;
+    }
+
+    function onPlayerEnemyCollision(player, enemy) {
+      // If player is falling and above enemy -> defeat enemy
+      const playerFalling = player.body.velocity.y > 150;
+      if (playerFalling && player.y < enemy.y) {
+        // stomped enemy
+        enemy.disableBody(true, true);
+        score += 100;
+        // bounce player up a little
+        player.setVelocityY(-300);
+      } else {
+        // player takes damage
+        hitPlayer.call(this);
+      }
+    }
+
+    function hitPlayer() {
+      // reduce life, respawn player or end game
+      lives -= 1;
+      // visual feedback
+      this.cameras.main.flash(200, 255, 0, 0);
+      if (lives <= 0) {
+        gameOver.call(this);
+      } else {
+        // respawn to safe spot
+        player.setX(100);
+        player.setY(420);
+        player.setVelocity(0,0);
+      }
+    }
+
+    function gameOver() {
+      // show a simple Game Over and restart on click
+      const go = this.add.text(this.cameras.main.midPoint.x, this.cameras.main.midPoint.y, 'GAME OVER\nClick to restart', {
+        font: '36px Arial', fill: '#ffdddd', align: 'center'
+      }).setOrigin(0.5);
+      this.input.once('pointerdown', () => {
+        // reset basic state and restart scene
+        score = 0; lives = 3;
+        playerStats.jumpsTimestamps = [];
+        playerStats.lastZones = [];
+        playerStats.zoneCounts = {};
+        this.scene.restart();
+      });
+    }
+
+    // spawn enemy centered inside a zone (simple version: y=300 or near a platform)
+    function spawnEnemyAtZone(zoneIndex) {
+      // compute x center of zone
+      const zoneWidth = WIDTH / NUM_ZONES;
+      const x = zoneIndex * zoneWidth + zoneWidth / 2;
+      // pick a y that is safe — try to spawn slightly above ground (if platform near you'd want to use that; keep simple)
+      const y = 420; // default platform-level y
+      // create an enemy (using the helper created in create())
+      this.createEnemy(x, y);
+      // small feedback text
+      const t = this.add.text(x, y - 40, '!', { font: '20px Arial', fill: '#fff' }).setOrigin(0.5);
+      this.tweens.add({ targets: t, y: t.y - 30, alpha: 0, duration: 700, onComplete: () => t.destroy() });
+    }
+
+  }); // end load
+  </script>
+</body>
+</html>
